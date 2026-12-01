@@ -1,10 +1,10 @@
 import os
+import sys
 import time
 import threading
 import cv2
 import pyaudio
 import numpy as np
-import urllib.request
 from PyQt6.QtCore import Qt, QThread, QTimer, QSize, QRunnable, pyqtSlot
 from PyQt6.QtGui import QImage, QPixmap, QActionGroup, QIcon, QFont, QPalette, QColor
 from PyQt6.QtWidgets import QMainWindow, QVBoxLayout, QHBoxLayout, QGridLayout, QDockWidget \
@@ -64,42 +64,7 @@ def create_default_frame(width, height, text, color=(64, 64, 64)):
     return frame
 
 
-def download_image_from_url(url, target_width, target_height):
-    """Download and process image from URL"""
-    try:
-        print(f"[INFO] Downloading image from: {url}")
-        
-        # Download image
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=10) as response:
-            img_array = np.asarray(bytearray(response.read()), dtype=np.uint8)
-            img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-        
-        if img is None:
-            raise Exception("Failed to decode image")
-        
-        # Convert to RGB
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        
-        # Resize to target dimensions
-        img = cv2.resize(img, (target_width, target_height), interpolation=cv2.INTER_AREA)
-        
-        print(f"[INFO] Successfully downloaded and processed image")
-        return img
-        
-    except Exception as e:
-        print(f"[WARNING] Failed to download image from URL: {e}")
-        return None
-
-
-# Try to download camera off image from URL
-NOCAM_IMAGE_URL = "https://www.shutterstock.com/image-vector/video-cam-off-icon-no-260nw-1750968803.jpg"
-NOCAM_FRAME = download_image_from_url(NOCAM_IMAGE_URL, FRAME_WIDTH, FRAME_HEIGHT)
-
-# Fallback to default frame if download fails
-if NOCAM_FRAME is None:
-    print("[WARNING] Using default 'Camera Off' frame")
-    NOCAM_FRAME = create_default_frame(FRAME_WIDTH, FRAME_HEIGHT, "Camera Off")
+NOCAM_FRAME = create_default_frame(FRAME_WIDTH, FRAME_HEIGHT, "Camera Off")
 
 # Microphone off image - using default
 NOMIC_FRAME = create_default_frame(100, 50, "Mic Off", (128, 0, 0))
@@ -1138,7 +1103,7 @@ class MainWindow(QMainWindow):
 
         self.login_dialog = LoginDialog(self)
         if not self.login_dialog.exec():
-            exit()
+            sys.exit(0)
         
         self.server_conn.name = self.login_dialog.get_name()
         self.server_conn.server_host = self.login_dialog.get_server_host()
@@ -1530,6 +1495,12 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         """Handle window resize to update overlay position"""
         super().resizeEvent(event)
+        if hasattr(self, 'controls_overlay'):
+            self.controls_overlay.update_position(self.geometry())
+
+    def moveEvent(self, event):
+        """Handle window move to keep overlay aligned"""
+        super().moveEvent(event)
         if hasattr(self, 'controls_overlay'):
             self.controls_overlay.update_position(self.geometry())
 
