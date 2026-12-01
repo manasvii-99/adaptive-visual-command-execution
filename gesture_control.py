@@ -130,6 +130,37 @@ class GestureController(QThread):
         except Exception as e:
             print(f"[GESTURE] Error setting camera state: {e}")
 
+    def _init_models(self):
+        """Initialize MediaPipe models. Subclasses may override to load extra models."""
+        self.mp_face_detection = mp.solutions.face_detection
+        self.mp_drawing = mp.solutions.drawing_utils
+        self.face_detection = self.mp_face_detection.FaceDetection(
+            model_selection=0,
+            min_detection_confidence=0.5
+        )
+
+    def _process_frame(self, frame):
+        """Run detection on a single RGB frame."""
+        results = self.face_detection.process(frame)
+        self.detection_results = results
+
+        face_detected = results.detections is not None and len(results.detections) > 0
+        self.update_face_counters(face_detected)
+
+        if self.control_transmission:
+            self.handle_camera_transmission(face_detected)
+        else:
+            self.handle_local_hide(face_detected)
+
+    def _cleanup_models(self):
+        """Release MediaPipe model resources."""
+        if self.face_detection is not None:
+            try:
+                self.face_detection.close()
+            except Exception:
+                pass
+            self.face_detection = None
+
     def run(self):
         """Main thread loop with async initialization"""
         self.running = True
@@ -142,62 +173,47 @@ class GestureController(QThread):
 
         try:
             self.status_update_signal.emit("Gesture Control: Loading MediaPipe models...")
-            self.mp_face_detection = mp.solutions.face_detection
-            self.mp_drawing = mp.solutions.drawing_utils
-            
             import os
             if hasattr(os, 'nice'):
                 try:
                     os.nice(5)
-                except:
+                except Exception:
                     pass
-            
-            self.face_detection = self.mp_face_detection.FaceDetection(
-                model_selection=0,
-                min_detection_confidence=0.5
-            )
+
+            self._init_models()
 
             self.initialized = True
             self.initialization_complete_signal.emit(True)
             mode = "with camera control" if self.control_transmission else "preview only"
             self.status_update_signal.emit(f"Gesture Control: Started ({mode})")
-            
+
         except Exception as e:
             self.initialized = False
             self.initialization_complete_signal.emit(False)
             self.status_update_signal.emit(f"Gesture Control: Initialization failed - {str(e)}")
             return
 
-        while self.running and self.initialized:
-            try:
-                frame = None
-                with self.frame_lock:
-                    if self.last_detection_frame is not None:
-                        frame = self.last_detection_frame.copy()
-                
-                if frame is None:
-                    time.sleep(0.05)
-                    continue
+        try:
+            while self.running and self.initialized:
+                try:
+                    frame = None
+                    with self.frame_lock:
+                        if self.last_detection_frame is not None:
+                            frame = self.last_detection_frame.copy()
 
-                results = self.face_detection.process(frame)
-                self.detection_results = results
+                    if frame is None:
+                        time.sleep(0.05)
+                        continue
 
-                face_detected = results.detections is not None and len(results.detections) > 0
+                    self._process_frame(frame)
+                    time.sleep(0.1)
 
-                self.update_face_counters(face_detected)
-                
-                if self.control_transmission:
-                    self.handle_camera_transmission(face_detected)
-                else:
-                    self.handle_local_hide(face_detected)
-
-                time.sleep(0.1)
-
-            except Exception as e:
-                self.status_update_signal.emit(f"Gesture Control: Error - {str(e)}")
-                time.sleep(1)
-
-        self.status_update_signal.emit("Gesture Control: Stopped")
+                except Exception as e:
+                    self.status_update_signal.emit(f"Gesture Control: Error - {str(e)}")
+                    time.sleep(1)
+        finally:
+            self._cleanup_models()
+            self.status_update_signal.emit("Gesture Control: Stopped")
 
     def on_initialization_complete(self, success):
         """Called when initialization completes"""
@@ -463,88 +479,35 @@ class AdvancedGestureController(GestureController):
         self.last_gesture_time = {}
         self.gesture_cooldown = 3.0
 
-    def run(self):
-        """Enhanced run method with hand detection"""
-        self.running = True
-        self.status_update_signal.emit("Advanced Gesture Control: Initializing...")
+    def _init_models(self):
+        """Initialize face and hand MediaPipe models."""
+        super()._init_models()
+        self.mp_hands = mp.solutions.hands
+        self.hands = self.mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=2,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
 
-        camera = self.main_window.client.camera
-        if not camera:
-            self.status_update_signal.emit("Gesture Control: Error - No camera available")
-            return
+    def _process_frame(self, frame):
+        """Process face presence and hand gestures for a single RGB frame."""
+        super()._process_frame(frame)
+        hand_results = self.hands.process(frame)
+        self.hand_results = hand_results
 
-        try:
-            self.status_update_signal.emit("Advanced Gesture Control: Loading models...")
-            
-            import os
-            if hasattr(os, 'nice'):
-                try:
-                    os.nice(5)
-                except:
-                    pass
-            
-            self.mp_face_detection = mp.solutions.face_detection
-            self.mp_drawing = mp.solutions.drawing_utils
-            self.face_detection = self.mp_face_detection.FaceDetection(
-                model_selection=0,
-                min_detection_confidence=0.5
-            )
-            
-            self.mp_hands = mp.solutions.hands
-            self.hands = self.mp_hands.Hands(
-                static_image_mode=False,
-                max_num_hands=2,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5
-            )
-            
-            self.initialized = True
-            self.initialization_complete_signal.emit(True)
-            mode = "with camera control" if self.control_transmission else "preview only"
-            self.status_update_signal.emit(f"Advanced Gesture Control: Started ({mode})")
-            
-        except Exception as e:
-            self.initialized = False
-            self.initialization_complete_signal.emit(False)
-            self.status_update_signal.emit(f"Advanced Gesture Control: Initialization failed - {str(e)}")
-            return
+        if hand_results.multi_hand_landmarks:
+            self.process_hand_gestures(hand_results.multi_hand_landmarks)
 
-        while self.running and self.initialized:
+    def _cleanup_models(self):
+        """Release face and hand MediaPipe model resources."""
+        if self.hands is not None:
             try:
-                frame = None
-                with self.frame_lock:
-                    if self.last_detection_frame is not None:
-                        frame = self.last_detection_frame.copy()
-                
-                if frame is None:
-                    time.sleep(0.05)
-                    continue
-
-                face_results = self.face_detection.process(frame)
-                face_detected = face_results.detections is not None and len(face_results.detections) > 0
-
-                self.detection_results = face_results
-
-                self.update_face_counters(face_detected)
-                
-                if self.control_transmission:
-                    self.handle_camera_transmission(face_detected)
-                else:
-                    self.handle_local_hide(face_detected)
-
-                hand_results = self.hands.process(frame)
-                self.hand_results = hand_results
-
-                if hand_results.multi_hand_landmarks:
-                    self.process_hand_gestures(hand_results.multi_hand_landmarks)
-
-                time.sleep(0.1)
-
-            except Exception as e:
-                self.status_update_signal.emit(f"Advanced Gesture Control: Error - {str(e)}")
-                time.sleep(1)
-
-        self.status_update_signal.emit("Advanced Gesture Control: Stopped")
+                self.hands.close()
+            except Exception:
+                pass
+            self.hands = None
+        super()._cleanup_models()
 
     def draw_detection_boxes(self, frame):
         """Enhanced drawing with hand landmarks"""
@@ -625,24 +588,29 @@ class AdvancedGestureController(GestureController):
             return frame
 
     def process_hand_gestures(self, hand_landmarks_list):
-        """Process hand gestures with cooldown mechanism"""
-        for hand_landmarks in hand_landmarks_list:
-            gesture = self.detect_gesture(hand_landmarks)
+        """Process hand gestures using the primary detected hand with cooldown."""
+        if not hand_landmarks_list:
+            return
+        gesture = self.detect_gesture(hand_landmarks_list[0])
+        if gesture is None:
+            self.gesture_counter = 0
+            self.last_gesture = None
+            return
 
-            if gesture == self.last_gesture:
-                self.gesture_counter += 1
-            else:
+        if gesture == self.last_gesture:
+            self.gesture_counter += 1
+        else:
+            self.gesture_counter = 1
+            self.last_gesture = gesture
+
+        if self.gesture_counter >= self.gesture_threshold:
+            current_time = time.time()
+            last_time = self.last_gesture_time.get(gesture, 0)
+
+            if current_time - last_time >= self.gesture_cooldown:
+                self.execute_gesture_command(gesture)
+                self.last_gesture_time[gesture] = current_time
                 self.gesture_counter = 0
-                self.last_gesture = gesture
-
-            if self.gesture_counter >= self.gesture_threshold:
-                current_time = time.time()
-                last_time = self.last_gesture_time.get(gesture, 0)
-                
-                if current_time - last_time >= self.gesture_cooldown:
-                    self.execute_gesture_command(gesture)
-                    self.last_gesture_time[gesture] = current_time
-                    self.gesture_counter = 0
 
     def detect_gesture(self, hand_landmarks):
         """Enhanced gesture detection"""
@@ -664,12 +632,15 @@ class AdvancedGestureController(GestureController):
                 tip_dist = ((tip.x - wrist.x)**2 + (tip.y - wrist.y)**2)**0.5
                 mcp_dist = ((mcp.x - wrist.x)**2 + (mcp.y - wrist.y)**2)**0.5
                 return tip_dist > mcp_dist * 1.2
-            
+
+            palm_size = max(((middle_mcp.x - wrist.x)**2 + (middle_mcp.y - wrist.y)**2)**0.5, 1e-6)
+            thumb_dist = ((thumb_tip.x - thumb_mcp.x)**2 + (thumb_tip.y - thumb_mcp.y)**2)**0.5
+
             index_extended = is_finger_extended(index_tip, index_mcp, wrist)
             middle_extended = is_finger_extended(middle_tip, middle_mcp, wrist)
             ring_extended = is_finger_extended(ring_tip, ring_mcp, wrist)
             pinky_extended = is_finger_extended(pinky_tip, pinky_mcp, wrist)
-            thumb_extended = ((thumb_tip.x - thumb_mcp.x)**2 + (thumb_tip.y - thumb_mcp.y)**2)**0.5 > 0.1
+            thumb_extended = (thumb_dist / palm_size) > 0.7
             
             fingers_extended = [thumb_extended, index_extended, middle_extended, ring_extended, pinky_extended]
             num_extended = sum(fingers_extended)
