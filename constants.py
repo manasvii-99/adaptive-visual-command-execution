@@ -27,6 +27,9 @@ AUDIO = 'Audio'
 TEXT = 'Text'
 FILE = 'File'
 
+CAMERA_OFF_MARKER = b'CAMERA_OFF_MARKER_V1'
+AUDIO_OFF_MARKER = b'AUDIO_OFF_MARKER_V1'
+
 # UDP datagram chunking (keeps each datagram below standard 1500-byte Ethernet MTU)
 UDP_CHUNK_PAYLOAD = 1200
 UDP_RECV_SIZE = 2048

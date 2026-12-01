@@ -10,7 +10,8 @@ from PyQt6.QtGui import QImage, QPixmap, QActionGroup, QIcon, QFont, QPalette, Q
 from PyQt6.QtWidgets import QMainWindow, QVBoxLayout, QHBoxLayout, QGridLayout, QDockWidget \
     , QLabel, QWidget, QListWidget, QListWidgetItem, QMessageBox \
     , QComboBox, QTextEdit, QLineEdit, QPushButton, QFileDialog \
-    , QDialog, QMenu, QWidgetAction, QCheckBox, QFrame, QSizePolicy
+    , QDialog, QMenu, QWidgetAction, QCheckBox, QFrame, QSizePolicy \
+    , QFormLayout, QSpinBox, QDoubleSpinBox, QDialogButtonBox
 
 from constants import *
 # Import camera off marker from client module
@@ -493,6 +494,9 @@ class VideoControlsOverlay(QWidget):
         else:
             gesture_action = menu.addAction("Start Gesture Control")
             gesture_action.triggered.connect(self.main_window.toggle_gesture_control)
+
+        gesture_settings_action = menu.addAction("Gesture Settings...")
+        gesture_settings_action.triggered.connect(self.main_window.open_gesture_settings)
         
         menu.addSeparator()
         
@@ -1002,6 +1006,66 @@ class ChatWidget(QWidget):
         scrollbar.setValue(scrollbar.maximum())
 
 
+class GestureSettingsDialog(QDialog):
+    """Dialog for customizing gesture-to-command mappings and thresholds."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from gesture_control import GESTURE_ACTIONS, load_gesture_config
+
+        self.setWindowTitle("Gesture Control Settings")
+        self.setMinimumWidth(420)
+        self.cfg = load_gesture_config()
+        self.combo_boxes = {}
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        for gesture, action_key in self.cfg["gesture_map"].items():
+            combo = QComboBox(self)
+            for key, label in GESTURE_ACTIONS.items():
+                combo.addItem(label, key)
+            idx = combo.findData(action_key)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            self.combo_boxes[gesture] = combo
+            form.addRow(gesture.replace("_", " ").title() + ":", combo)
+
+        self.absent_spin = QSpinBox(self)
+        self.absent_spin.setRange(1, 300)
+        self.absent_spin.setValue(self.cfg["face_absent_threshold"])
+        form.addRow("Face Absent Frames:", self.absent_spin)
+
+        self.present_spin = QSpinBox(self)
+        self.present_spin.setRange(1, 100)
+        self.present_spin.setValue(self.cfg["face_present_threshold"])
+        form.addRow("Face Present Frames:", self.present_spin)
+
+        self.cooldown_spin = QDoubleSpinBox(self)
+        self.cooldown_spin.setRange(0.5, 30.0)
+        self.cooldown_spin.setSingleStep(0.5)
+        self.cooldown_spin.setValue(self.cfg["gesture_cooldown"])
+        form.addRow("Gesture Cooldown (s):", self.cooldown_spin)
+
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_config(self) -> dict:
+        return {
+            "face_absent_threshold": self.absent_spin.value(),
+            "face_present_threshold": self.present_spin.value(),
+            "gesture_cooldown": self.cooldown_spin.value(),
+            "gesture_map": {
+                g: combo.currentData() for g, combo in self.combo_boxes.items()
+            },
+        }
+
+
 class LoginDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1326,6 +1390,17 @@ class MainWindow(QMainWindow):
         """Toggle microphone state and update all UI elements"""
         self.client.microphone_enabled = not self.client.microphone_enabled
         self.update_microphone_ui_state()
+
+    def open_gesture_settings(self):
+        """Open GestureSettingsDialog and apply changes immediately."""
+        from gesture_control import save_gesture_config
+
+        dialog = GestureSettingsDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            cfg = dialog.get_config()
+            save_gesture_config(cfg)
+            if getattr(self, "gesture_controller", None) is not None:
+                self.gesture_controller.reload_config(cfg)
     
     def toggle_gesture_control(self):
         """Handle gesture control button click with proper mode selection and cleanup"""

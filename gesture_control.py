@@ -1,9 +1,69 @@
+import json
+import os
 import cv2
 import mediapipe as mp
 import threading
 import time
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
+
+GESTURE_CONFIG_PATH = "gesture_config.json"
+
+GESTURE_ACTIONS = {
+    "toggle_mic": "Toggle Microphone",
+    "toggle_camera": "Toggle Camera",
+    "send_wave": "Send Wave (Hello)",
+    "privacy_mode": "Privacy Mode (Mute/Unmute All)",
+    "raise_hand": "Raise Hand (Attention)",
+    "none": "Disabled",
+}
+
+DEFAULT_GESTURE_CONFIG = {
+    "face_absent_threshold": 30,
+    "face_present_threshold": 10,
+    "gesture_cooldown": 3.0,
+    "gesture_map": {
+        "thumbs_up": "toggle_mic",
+        "peace_sign": "toggle_camera",
+        "open_palm": "send_wave",
+        "fist": "privacy_mode",
+        "pointing_up": "raise_hand",
+    },
+}
+
+
+def load_gesture_config(path: str = GESTURE_CONFIG_PATH) -> dict:
+    """Load gesture config from JSON, merging with defaults."""
+    cfg = {
+        "face_absent_threshold": DEFAULT_GESTURE_CONFIG["face_absent_threshold"],
+        "face_present_threshold": DEFAULT_GESTURE_CONFIG["face_present_threshold"],
+        "gesture_cooldown": DEFAULT_GESTURE_CONFIG["gesture_cooldown"],
+        "gesture_map": dict(DEFAULT_GESTURE_CONFIG["gesture_map"]),
+    }
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                if isinstance(loaded.get("face_absent_threshold"), int):
+                    cfg["face_absent_threshold"] = max(1, loaded["face_absent_threshold"])
+                if isinstance(loaded.get("face_present_threshold"), int):
+                    cfg["face_present_threshold"] = max(1, loaded["face_present_threshold"])
+                if isinstance(loaded.get("gesture_cooldown"), (int, float)):
+                    cfg["gesture_cooldown"] = max(0.5, float(loaded["gesture_cooldown"]))
+                if isinstance(loaded.get("gesture_map"), dict):
+                    for k, v in loaded["gesture_map"].items():
+                        if k in cfg["gesture_map"] and v in GESTURE_ACTIONS:
+                            cfg["gesture_map"][k] = v
+        except Exception as e:
+            print(f"[GESTURE] Failed to load {path}: {e}")
+    return cfg
+
+
+def save_gesture_config(cfg: dict, path: str = GESTURE_CONFIG_PATH) -> None:
+    """Persist gesture config to JSON."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
 
 
 class GestureController(QThread):
@@ -32,11 +92,12 @@ class GestureController(QThread):
         self.mp_drawing = None
         self.face_detection = None
 
+        self.config = load_gesture_config()
         self.last_face_detected = False
         self.face_absent_counter = 0
         self.face_present_counter = 0
-        self.face_absent_threshold = 30
-        self.face_present_threshold = 10
+        self.face_absent_threshold = self.config["face_absent_threshold"]
+        self.face_present_threshold = self.config["face_present_threshold"]
 
         self.show_detection_boxes = True
         self.detection_results = None
@@ -461,6 +522,15 @@ class GestureController(QThread):
             f"Gesture: Thresholds updated - Absent: {absent_threshold}, Present: {present_threshold}"
         )
 
+    def reload_config(self, cfg: dict = None):
+        """Apply updated gesture configuration at runtime."""
+        self.config = cfg if cfg is not None else load_gesture_config()
+        self.face_absent_threshold = self.config["face_absent_threshold"]
+        self.face_present_threshold = self.config["face_present_threshold"]
+        if hasattr(self, "gesture_cooldown"):
+            self.gesture_cooldown = self.config["gesture_cooldown"]
+        self.status_update_signal.emit("Gesture: Configuration updated")
+
 
 class AdvancedGestureController(GestureController):
     """Extended gesture controller with hand gestures"""
@@ -477,7 +547,7 @@ class AdvancedGestureController(GestureController):
         self.hand_results = None
         
         self.last_gesture_time = {}
-        self.gesture_cooldown = 3.0
+        self.gesture_cooldown = self.config["gesture_cooldown"]
 
     def _init_models(self):
         """Initialize face and hand MediaPipe models."""
@@ -661,21 +731,23 @@ class AdvancedGestureController(GestureController):
             return None
 
     def execute_gesture_command(self, gesture):
-        """Execute command based on detected gesture (thread-safe via Qt signals)."""
+        """Execute configured command based on detected gesture (thread-safe via Qt signals)."""
         try:
-            if gesture == "thumbs_up":
+            action = self.config["gesture_map"].get(gesture, "none")
+            label = gesture.replace("_", " ").title()
+            if action == "toggle_mic":
                 next_mic = not self.main_window.client.microphone_enabled
                 self.toggle_microphone_signal.emit()
                 status = "ON" if next_mic else "OFF"
-                self.status_update_signal.emit(f"Gesture: Thumbs up -> Microphone {status}")
-            elif gesture == "peace_sign":
+                self.status_update_signal.emit(f"Gesture: {label} -> Microphone {status}")
+            elif action == "toggle_camera":
                 next_cam = not self.main_window.client.camera_enabled
                 self.toggle_camera_signal.emit()
                 status = "ON" if next_cam else "OFF"
-                self.status_update_signal.emit(f"Gesture: Peace sign -> Camera {status}")
-            elif gesture == "open_palm":
-                self.send_gesture_chat_signal.emit("Open palm", "Hello! [Wave]")
-            elif gesture == "fist":
+                self.status_update_signal.emit(f"Gesture: {label} -> Camera {status}")
+            elif action == "send_wave":
+                self.send_gesture_chat_signal.emit(label, "Hello! [Wave]")
+            elif action == "privacy_mode":
                 cam_on = self.main_window.client.camera_enabled
                 mic_on = self.main_window.client.microphone_enabled
                 if cam_on or mic_on:
@@ -683,14 +755,14 @@ class AdvancedGestureController(GestureController):
                         self.toggle_camera_signal.emit()
                     if mic_on:
                         self.toggle_microphone_signal.emit()
-                    self.status_update_signal.emit("Gesture: Fist -> Privacy Mode (Muted all)")
+                    self.status_update_signal.emit(f"Gesture: {label} -> Privacy Mode (Muted all)")
                 else:
                     self.toggle_camera_signal.emit()
                     self.toggle_microphone_signal.emit()
-                    self.status_update_signal.emit("Gesture: Fist -> Unmuted all")
-            elif gesture == "pointing_up":
+                    self.status_update_signal.emit(f"Gesture: {label} -> Unmuted all")
+            elif action == "raise_hand":
                 self.send_gesture_chat_signal.emit(
-                    "Pointing up", "[Raised Hand - Requesting Attention]"
+                    label, "[Raised Hand - Requesting Attention]"
                 )
         except Exception as e:
             print(f"[GESTURE] Command execution error: {e}")

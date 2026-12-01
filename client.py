@@ -18,9 +18,6 @@ from constants import *
 
 DEFAULT_SERVER_HOST = os.environ.get("AVCE_SERVER_HOST", "127.0.0.1")
 
-# Special marker for camera off state
-CAMERA_OFF_MARKER = b'CAMERA_OFF_MARKER_V1'
-
 
 class Client:
     def __init__(self, name: str, current_device=False):
@@ -78,13 +75,16 @@ class Client:
             return CAMERA_OFF_MARKER
 
     def get_audio(self):
-        if not self.microphone_enabled:
+        if not self.microphone_enabled or self.microphone is None or not self.microphone.microphone_available:
             self.audio_data = None
-            return None
+            return AUDIO_OFF_MARKER
 
-        if self.microphone is not None:
-            self.audio_data = self.microphone.get_data()
+        data = self.microphone.get_data()
+        if data is None:
+            self.audio_data = None
+            return AUDIO_OFF_MARKER
 
+        self.audio_data = data
         return self.audio_data
 
 
@@ -475,7 +475,10 @@ class ServerConnection(QThread):
                     all_clients[client_name].video_frame = msg.data
 
             elif msg.data_type == AUDIO:
-                all_clients[client_name].push_audio(msg.data)
+                if (isinstance(msg.data, (bytes, bytearray)) and bytes(msg.data) == AUDIO_OFF_MARKER) or msg.data is None:
+                    all_clients[client_name].push_audio(None)
+                else:
+                    all_clients[client_name].push_audio(msg.data)
             elif msg.data_type == TEXT:
                 self.add_msg_signal.emit(client_name, msg.data)
             elif msg.data_type == FILE:
