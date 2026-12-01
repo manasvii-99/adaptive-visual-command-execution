@@ -3,7 +3,6 @@ import threading
 import time
 import os
 import traceback
-import pickle
 from dataclasses import dataclass, field
 
 from constants import *
@@ -34,10 +33,10 @@ class Client:
                 if addr is None:
                     # Skip if no media address registered yet
                     return
-                media_conns[data_type].sendto(pickle.dumps(msg), addr)
+                media_conns[data_type].sendto(msg.serialize(), addr)
             else:
                 if self.main_conn and not self.main_conn._closed:
-                    self.main_conn.send_bytes(pickle.dumps(msg))
+                    self.main_conn.send_bytes(msg.serialize())
         except (BrokenPipeError, ConnectionResetError, OSError, socket.error) as e:
             print(f"[{self.name}] [ERROR] Send failed: {e}")
             self.connected = False
@@ -116,9 +115,9 @@ def media_server(media: str, port: int):
                 continue
                 
             try:
-                msg: Message = pickle.loads(msg_bytes)
-            except pickle.UnpicklingError:
-                print(f"[{addr}] [{media}] [ERROR] UnpicklingError")
+                msg: Message = Message.deserialize(msg_bytes)
+            except (ValueError, KeyError, UnicodeDecodeError) as e:
+                print(f"[{addr}] [{media}] [ERROR] Deserialization error: {e}")
                 continue
 
             if msg.request == ADD:
@@ -220,7 +219,7 @@ def handle_main_conn(name: str):
                     print(f"[{name}] Empty message received, client disconnecting")
                     break
                     
-                msg = pickle.loads(msg_bytes)
+                msg = Message.deserialize(msg_bytes)
                 print(f"[{name}] Received: {msg}")
                 
                 if msg.request == DISCONNECT:
@@ -245,8 +244,8 @@ def handle_main_conn(name: str):
             except (ConnectionResetError, BrokenPipeError, OSError) as e:
                 print(f"[{name}] Connection error: {e}")
                 break
-            except pickle.UnpicklingError:
-                print(f"[{name}] [ERROR] UnpicklingError")
+            except (ValueError, KeyError, UnicodeDecodeError) as e:
+                print(f"[{name}] [ERROR] Deserialization error: {e}")
                 continue
             except Exception as e:
                 print(f"[{name}] Unexpected error: {e}")

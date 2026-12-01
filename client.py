@@ -3,7 +3,6 @@ import socket
 import threading
 import time
 import sys
-import pickle
 from collections import defaultdict, deque
 import os
 from PyQt6.QtCore import QThreadPool, QRunnable, QThread, pyqtSignal, pyqtSlot
@@ -104,7 +103,8 @@ class ServerConnection(QThread):
         self.audio_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
         self.connected = False
-        self.recieving_filename = None
+        self.receiving_files = {}
+        self.downloads_dir = "downloads"
 
     def run(self):
         if not self.init_conn():
@@ -250,11 +250,18 @@ class ServerConnection(QThread):
         except Exception:
             pass
 
+        for sender, (filepath, fhandle) in list(self.receiving_files.items()):
+            try:
+                fhandle.close()
+            except Exception:
+                pass
+        self.receiving_files.clear()
+
     def send_msg(self, conn: socket.socket, msg: Message):
         if not self.connected and msg.request != ADD:
             return
         try:
-            msg_bytes = pickle.dumps(msg)
+            msg_bytes = msg.serialize()
             if msg.data_type in [VIDEO, AUDIO]:
                 max_size = MEDIA_SIZE[msg.data_type]
                 if len(msg_bytes) > max_size:
@@ -313,7 +320,7 @@ class ServerConnection(QThread):
 
                     # Build message
                     msg = Message(self.name, POST, media, data)
-                    msg_bytes = pickle.dumps(msg)
+                    msg_bytes = msg.serialize()
 
                     # Check size
                     if len(msg_bytes) > MEDIA_SIZE[media]:
@@ -329,7 +336,7 @@ class ServerConnection(QThread):
                         continue
 
                     msg = Message(self.name, POST, media, data)
-                    msg_bytes = pickle.dumps(msg)
+                    msg_bytes = msg.serialize()
 
                     if len(msg_bytes) > MEDIA_SIZE[media]:
                         print(
@@ -378,9 +385,9 @@ class ServerConnection(QThread):
                     continue
 
                 try:
-                    msg = pickle.loads(msg_bytes)
-                except pickle.UnpicklingError:
-                    print(f"[{self.name}] [{media}] [ERROR] UnpicklingError")
+                    msg = Message.deserialize(msg_bytes)
+                except (ValueError, KeyError, UnicodeDecodeError) as e:
+                    print(f"[{self.name}] [{media}] [ERROR] Deserialization error: {e}")
                     consecutive_errors += 1
                     if consecutive_errors >= max_errors:
                         break
@@ -469,26 +476,42 @@ class ServerConnection(QThread):
             all_clients.pop(client_name)
 
     def handle_file_message(self, msg, client_name):
-        """Handle file transfer messages"""
+        """Handle file transfer messages safely per sender in downloads/."""
         if isinstance(msg.data, str):
-            if os.path.exists(msg.data):
-                filename, ext = os.path.splitext(msg.data)
+            safe_name = os.path.basename(msg.data).strip()
+            if not safe_name or safe_name in (".", ".."):
+                print(f"[{self.name}] [WARN] Rejected invalid filename from {client_name}: {msg.data!r}")
+                return
+
+            os.makedirs(self.downloads_dir, exist_ok=True)
+            dest_path = os.path.join(self.downloads_dir, safe_name)
+            if os.path.exists(dest_path):
+                stem, ext = os.path.splitext(safe_name)
                 i = 1
-                while os.path.exists(f"{filename}({i}){ext}"):
+                while os.path.exists(os.path.join(self.downloads_dir, f"{stem}({i}){ext}")):
                     i += 1
-                msg.data = f"{filename}({i}){ext}"
-            self.recieving_filename = msg.data
-            with open(self.recieving_filename, 'wb') as f:
-                pass
+                dest_path = os.path.join(self.downloads_dir, f"{stem}({i}){ext}")
+
+            if client_name in self.receiving_files:
+                try:
+                    self.receiving_files[client_name][1].close()
+                except Exception:
+                    pass
+
+            fhandle = open(dest_path, 'wb')
+            self.receiving_files[client_name] = (dest_path, fhandle)
         elif msg.data is None:
-            if self.recieving_filename:
+            entry = self.receiving_files.pop(client_name, None)
+            if entry:
+                dest_path, fhandle = entry
+                fhandle.close()
                 self.add_msg_signal.emit(
-                    client_name, f"File {self.recieving_filename} received.")
-                self.recieving_filename = None
-        else:
-            if self.recieving_filename:
-                with open(self.recieving_filename, 'ab') as f:
-                    f.write(msg.data)
+                    client_name, f"File {os.path.basename(dest_path)} received.")
+        elif isinstance(msg.data, (bytes, bytearray)):
+            entry = self.receiving_files.get(client_name)
+            if entry:
+                _, fhandle = entry
+                fhandle.write(msg.data)
 
 
 client = Client("You", current_device=True)
