@@ -11,6 +11,7 @@ from constants import *
 IP = ''  # Bind to all available interfaces
 
 clients = {} # list of clients connected to the server
+clients_lock = threading.RLock()
 video_conn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 audio_conn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 media_conns = {VIDEO: video_conn, AUDIO: audio_conn}
@@ -48,8 +49,11 @@ class Client:
 def broadcast_msg(from_name: str, request: str, data_type: str = None, data: any = None):
     """Broadcast message to all connected clients except sender"""
     clients_to_remove = []
-    
-    for client_name, client in clients.items():
+
+    with clients_lock:
+        snapshot = list(clients.items())
+
+    for client_name, client in snapshot:
         if client.name == from_name:
             continue
         if not client.connected:
@@ -63,9 +67,11 @@ def broadcast_msg(from_name: str, request: str, data_type: str = None, data: any
     
     # Clean up disconnected clients
     for client_name in clients_to_remove:
-        if client_name in clients:
+        with clients_lock:
+            target = clients.get(client_name)
+        if target is not None:
             print(f"[CLEANUP] Removing disconnected client: {client_name}")
-            cleanup_client(clients[client_name])
+            cleanup_client(target)
 
 
 def multicast_msg(from_name: str, request: str, to_names: tuple[str], data_type: str = None, data: any = None):
@@ -73,14 +79,15 @@ def multicast_msg(from_name: str, request: str, to_names: tuple[str], data_type:
     if not to_names:
         broadcast_msg(from_name, request, data_type, data)
         return
-        
-    for name in to_names:
-        if name not in clients:
-            continue
-        if not clients[name].connected:
+
+    with clients_lock:
+        targets = [(name, clients[name]) for name in to_names if name in clients]
+
+    for name, target in targets:
+        if not target.connected:
             continue
         try:
-            clients[name].send_msg(from_name, request, data_type, data)
+            target.send_msg(from_name, request, data_type, data)
         except Exception as e:
             print(f"[MULTICAST] Error sending to {name}: {e}")
 
@@ -115,12 +122,12 @@ def media_server(media: str, port: int):
                 continue
 
             if msg.request == ADD:
-                if msg.from_name not in clients:
-                    print(f"[{addr}] [{media}] [ERROR] Client {msg.from_name} not found for ADD request")
-                    continue
-                    
-                client = clients[msg.from_name]
-                client.media_addrs[media] = addr
+                with clients_lock:
+                    client = clients.get(msg.from_name)
+                    if client is None:
+                        print(f"[{addr}] [{media}] [ERROR] Client {msg.from_name} not found for ADD request")
+                        continue
+                    client.media_addrs[media] = addr
                 print(f"[{addr}] [{media}] {msg.from_name} registered")
                 
             elif msg.request == POST:
@@ -158,8 +165,9 @@ def cleanup_client(client: Client):
             except:
                 client.main_conn.close()
                 
-        if client.name in clients:
-            clients.pop(client.name)
+        with clients_lock:
+            if client.name in clients and clients[client.name] is client:
+                clients.pop(client.name)
             
     except Exception as e:
         print(f"[CLEANUP] Error cleaning up {client.name}: {e}")
@@ -181,20 +189,23 @@ def disconnect_client(client: Client):
 
 def handle_main_conn(name: str):
     """Handle main TCP connection for a client"""
-    if name not in clients:
+    with clients_lock:
+        client: Client = clients.get(name)
+    if client is None:
         print(f"[ERROR] Client {name} not found in handle_main_conn")
         return
-        
-    client: Client = clients[name]
+
     conn = client.main_conn
 
     try:
         # Send list of existing clients to new client
-        for client_name in list(clients.keys()):  # Use list() to avoid dict changing during iteration
-            if client_name == name:
-                continue
-            if client_name in clients and clients[client_name].connected:
-                client.send_msg(client_name, ADD)
+        with clients_lock:
+            existing_clients = [
+                c_name for c_name, c in clients.items()
+                if c_name != name and c.connected
+            ]
+        for client_name in existing_clients:
+            client.send_msg(client_name, ADD)
         
         # Notify other clients about new client
         broadcast_msg(name, ADD)
@@ -286,23 +297,26 @@ def main_server():
                 name = name_bytes.decode()
                 
                 # Check if name is already taken
-                if name in clients and clients[name].connected:
-                    error_msg = "Username already taken"
-                    conn.send_bytes(error_msg.encode())
-                    conn.close()
-                    print(f"[REJECTED] {name} - Username taken")
-                    continue
+                with clients_lock:
+                    existing = clients.get(name)
+                    if existing is not None and existing.connected:
+                        error_msg = "Username already taken"
+                        conn.send_bytes(error_msg.encode())
+                        conn.close()
+                        print(f"[REJECTED] {name} - Username taken")
+                        continue
                 
                 # Accept the client
                 conn.send_bytes(OK.encode())
                 conn.settimeout(None)  # Remove timeout for normal operation
                 
                 # Clean up any existing disconnected client with same name
-                if name in clients:
-                    cleanup_client(clients[name])
+                if existing is not None:
+                    cleanup_client(existing)
                 
                 # Create new client
-                clients[name] = Client(name, conn, True)
+                with clients_lock:
+                    clients[name] = Client(name, conn, True)
                 print(f"[ACCEPTED] {name} connected from {addr}")
 
                 # Start handler thread for this client
@@ -328,7 +342,9 @@ def main_server():
     finally:
         # Cleanup
         print("[SHUTDOWN] Cleaning up...")
-        for client in list(clients.values()):
+        with clients_lock:
+            remaining_clients = list(clients.values())
+        for client in remaining_clients:
             disconnect_client(client)
         main_socket.close()
         print("[SHUTDOWN] Server stopped")

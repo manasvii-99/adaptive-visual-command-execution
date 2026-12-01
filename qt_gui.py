@@ -1,4 +1,6 @@
 import os
+import time
+import threading
 import cv2
 import pyaudio
 import numpy as np
@@ -168,6 +170,15 @@ class Microphone:
             print(f"[ERROR] Microphone data capture failed: {e}")
             return None
 
+    def close(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop_stream()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+
 
 class AudioThread(QThread):
     def __init__(self, client, parent=None):
@@ -184,14 +195,30 @@ class AudioThread(QThread):
 
     def run(self):
         if self.client.microphone is not None:
+            self.cleanup()
             return
         while self.connected:
             self.update_audio()
+        self.cleanup()
 
     def update_audio(self):
-        data = self.client.get_audio()
+        data = self.client.pop_audio() if hasattr(self.client, 'pop_audio') else self.client.get_audio()
         if data is not None:
-            self.stream.write(data)
+            try:
+                self.stream.write(data)
+            except Exception:
+                pass
+        else:
+            self.msleep(10)
+
+    def cleanup(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop_stream()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
 
 
 # In qt_gui.py, replace the Camera class with this fixed version:
@@ -201,8 +228,11 @@ class Camera:
         self.cap = None
         self.camera_available = False
         self.gesture_controller = None
-        # CRITICAL FIX: Reduce max frame size to account for pickle overhead
-        self.max_frame_size = 25000  # Much safer limit (was 28000)
+        self.lock = threading.Lock()
+        self._latest_frame = None
+        self._latest_frame_time = 0.0
+        # Reduce max frame size to account for framing overhead
+        self.max_frame_size = 25000
         
         try:
             self.cap = cv2.VideoCapture(0)
@@ -230,34 +260,54 @@ class Camera:
     def set_gesture_controller(self, gesture_controller):
         """Set reference to gesture controller for drawing overlays"""
         self.gesture_controller = gesture_controller
-    
-    def get_frame(self, apply_overlays=False):
-        """Get camera frame with AGGRESSIVE compression to meet packet size limits"""
+
+    def capture_frame(self):
+        """Thread-safe capture of a single RGB frame, updating gesture detection."""
         if not self.camera_available or self.cap is None:
             return None
 
-        try:
-            ret, frame = self.cap.read()
-            if not ret:
+        with self.lock:
+            now = time.monotonic()
+            if self._latest_frame is not None and (now - self._latest_frame_time) < 0.025:
+                return self._latest_frame.copy()
+
+            try:
+                ret, frame = self.cap.read()
+                if not ret or frame is None:
+                    return None
+
+                frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                self._latest_frame = frame
+                self._latest_frame_time = now
+            except Exception as e:
+                print(f"[ERROR] Camera frame capture failed: {e}")
                 return None
 
-            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        if (self.gesture_controller is not None
+            and hasattr(self.gesture_controller, 'update_frame_for_detection')
+            and self.gesture_controller.running):
+            try:
+                self.gesture_controller.update_frame_for_detection(frame.copy())
+            except Exception as e:
+                print(f"[CAMERA] Gesture update error (non-fatal): {e}")
 
-            if (self.gesture_controller is not None
-                and hasattr(self.gesture_controller, 'update_frame_for_detection')
-                and self.gesture_controller.running):
-                try:
-                    self.gesture_controller.update_frame_for_detection(frame.copy())
-                except Exception as e:
-                    print(f"[CAMERA] Gesture update error (non-fatal): {e}")
+        return frame.copy()
 
-            tx_frame = frame.copy()
-            
+    def get_raw_frame(self):
+        """Get an unencoded RGB frame for local preview."""
+        return self.capture_frame()
+    
+    def get_frame(self, apply_overlays=False):
+        """Get camera frame with compression to meet packet size limits."""
+        tx_frame = self.capture_frame()
+        if tx_frame is None:
+            return None
+
+        try:
             if ENABLE_ENCODE:
-                # Start with lower quality to ensure we fit within packet size
-                quality = 40  # Lower starting quality (was 50)
-                max_attempts = 8  # More attempts (was 5)
+                quality = 40
+                max_attempts = 8
                 
                 for attempt in range(max_attempts):
                     encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
@@ -268,18 +318,14 @@ class Camera:
                         quality = max(5, quality - 5)
                         continue
                     
-                    # Account for pickle overhead (approximately 200-300 bytes)
                     estimated_packet_size = len(encoded) + 300
                     
                     if estimated_packet_size <= self.max_frame_size:
-                        # Success! Frame fits within limits
                         return encoded
                     
-                    # Too large, reduce quality
                     quality = max(5, quality - 5)
                     
                     if attempt == max_attempts - 1:
-                        # Last attempt - use minimum quality
                         print(f"[CAMERA] Warning: Frame too large ({estimated_packet_size} bytes), using minimum quality")
                         encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 5]
                         success, encoded = cv2.imencode('.jpg', cv2.cvtColor(tx_frame, cv2.COLOR_RGB2BGR), encode_param)
@@ -289,18 +335,25 @@ class Camera:
                             if estimated_size <= self.max_frame_size:
                                 return encoded
                             else:
-                                # Still too large - skip this frame
                                 print(f"[CAMERA] ERROR: Cannot encode frame small enough ({estimated_size} bytes) - SKIPPING FRAME")
                                 return None
-                
-                # Should never reach here, but return None if we do
                 return None
             else:
                 return tx_frame
 
         except Exception as e:
-            print(f"[ERROR] Camera frame capture failed: {e}")
+            print(f"[ERROR] Camera frame encoding failed: {e}")
             return None
+
+    def release(self):
+        with self.lock:
+            if self.cap is not None:
+                try:
+                    self.cap.release()
+                except Exception:
+                    pass
+                self.cap = None
+                self.camera_available = False
 
 class VideoControlButton(QPushButton):
     """Circular control button for video interface"""
@@ -571,39 +624,30 @@ class VideoWidget(QWidget):
         """
         if self.client.current_device:
             # LOCAL CLIENT
-            # Check if camera is disabled
+            camera = self.client.camera
+            # Keep feeding gesture detection even when camera transmission is off
             if not self.client.camera_enabled:
+                if (camera and camera.gesture_controller is not None
+                    and camera.gesture_controller.running
+                    and getattr(camera.gesture_controller, 'control_transmission', False)):
+                    camera.capture_frame()
                 frame = NOCAM_FRAME.copy()
             else:
-                # Camera is enabled, get frame
-                frame = self.client.camera.get_frame(apply_overlays=False) if self.client.camera else None
+                # Camera is enabled, get raw RGB frame directly (avoids JPEG encode/decode round-trip)
+                frame = camera.get_raw_frame() if camera else None
                 
                 if frame is None:
                     frame = NOCAM_FRAME.copy()
-                elif ENABLE_ENCODE and isinstance(frame, np.ndarray) and frame.dtype == np.uint8 and len(frame.shape) == 1:
-                    # This is an encoded frame (1D array of bytes)
-                    try:
-                        frame = cv2.imdecode(frame, cv2.IMREAD_COLOR)
-                        if frame is not None:
-                            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        else:
-                            frame = NOCAM_FRAME.copy()
-                    except Exception as e:
-                        print(f"[VIDEO] Decode error: {e}")
-                        frame = NOCAM_FRAME.copy()
                 
                 # Apply gesture overlays ONLY if camera is enabled
-                camera = self.client.camera
                 if (camera and camera.gesture_controller is not None
                     and hasattr(camera.gesture_controller, 'draw_detection_boxes')
                     and camera.gesture_controller.running
-                    and not camera.gesture_controller.local_hide_camera):  # Don't draw if locally hidden
-                    # Apply gesture detection boxes
+                    and not camera.gesture_controller.local_hide_camera):
                     frame = camera.gesture_controller.draw_detection_boxes(frame)
                 elif (camera and camera.gesture_controller is not None
                       and hasattr(camera.gesture_controller, 'local_hide_camera')
                       and camera.gesture_controller.local_hide_camera):
-                    # Gesture control is hiding local preview - show camera off image
                     frame = NOCAM_FRAME.copy()
         else:
             # REMOTE CLIENT
@@ -1075,6 +1119,8 @@ class MainWindow(QMainWindow):
         self.server_conn.add_client_signal.connect(self.add_client)
         self.server_conn.remove_client_signal.connect(self.remove_client)
         self.server_conn.add_msg_signal.connect(self.add_msg)
+        if hasattr(self.server_conn, 'connection_error_signal'):
+            self.server_conn.connection_error_signal.connect(self.on_connection_error)
 
         self.login_dialog = LoginDialog(self)
         if not self.login_dialog.exec():
@@ -1251,6 +1297,11 @@ class MainWindow(QMainWindow):
     
     def add_msg(self, from_name: str, msg: str):
         self.chat_widget.add_msg(from_name, "You", msg)
+
+    def on_connection_error(self, error_msg: str):
+        """Display connection errors safely on the main GUI thread."""
+        QMessageBox.critical(self, "Connection Error", error_msg)
+        self.close()
     
     def update_camera_ui_state(self):
         """Update all camera-related UI elements to match current state"""

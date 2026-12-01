@@ -1,9 +1,10 @@
 import errno
 import socket
+import threading
 import time
 import sys
 import pickle
-from collections import defaultdict
+from collections import defaultdict, deque
 import os
 from PyQt6.QtCore import QThreadPool, QRunnable, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -29,6 +30,8 @@ class Client:
 
         self.video_frame = None
         self.audio_data = None
+        self._audio_lock = threading.Lock()
+        self._audio_queue = deque(maxlen=16)
 
         if self.current_device:
             self.camera = Camera()
@@ -39,6 +42,18 @@ class Client:
 
         self.camera_enabled = True
         self.microphone_enabled = True
+
+    def push_audio(self, data):
+        with self._audio_lock:
+            self.audio_data = data
+            if data is not None:
+                self._audio_queue.append(data)
+
+    def pop_audio(self):
+        with self._audio_lock:
+            if self._audio_queue:
+                return self._audio_queue.popleft()
+            return None
 
     def get_video(self):
         """Get video frame for transmission or display"""
@@ -78,6 +93,7 @@ class ServerConnection(QThread):
     add_client_signal = pyqtSignal(Client)
     remove_client_signal = pyqtSignal(str)
     add_msg_signal = pyqtSignal(str, str)
+    connection_error_signal = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -122,10 +138,8 @@ class ServerConnection(QThread):
 
             if conn_status != OK:
                 print(f"[ERROR] Server rejected connection: {conn_status}")
-                QMessageBox.critical(None, "Error", conn_status)
                 self.main_socket.close()
-                if hasattr(self, 'window'):
-                    window.close()
+                self.connection_error_signal.emit(conn_status)
                 return False
 
             try:
@@ -431,7 +445,7 @@ class ServerConnection(QThread):
                     all_clients[client_name].video_frame = msg.data
 
             elif msg.data_type == AUDIO:
-                all_clients[client_name].audio_data = msg.data
+                all_clients[client_name].push_audio(msg.data)
             elif msg.data_type == TEXT:
                 self.add_msg_signal.emit(client_name, msg.data)
             elif msg.data_type == FILE:
