@@ -1073,7 +1073,7 @@ class LoginDialog(QDialog):
     
     def init_ui(self):
         self.setWindowTitle("Join Video Conference")
-        self.setFixedSize(400, 260)
+        self.setFixedSize(400, 340)
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: {COLORS['surface']};
@@ -1082,7 +1082,7 @@ class LoginDialog(QDialog):
 
         self.layout = QVBoxLayout()
         self.layout.setContentsMargins(30, 24, 30, 24)
-        self.layout.setSpacing(14)
+        self.layout.setSpacing(12)
         self.setLayout(self.layout)
 
         title_label = QLabel("Join Conference")
@@ -1123,18 +1123,39 @@ class LoginDialog(QDialog):
         self.host_edit.setStyleSheet(input_style)
         self.layout.addWidget(self.host_edit)
 
+        self.token_edit = QLineEdit(self)
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setText(os.environ.get("AVCE_AUTH_TOKEN", ""))
+        self.token_edit.setPlaceholderText("Auth token (optional)")
+        self.token_edit.setStyleSheet(input_style)
+        self.layout.addWidget(self.token_edit)
+
+        self.tls_checkbox = QCheckBox("Use TLS for control channel", self)
+        self.tls_checkbox.setChecked(
+            os.environ.get("AVCE_USE_TLS", "").lower() in ("1", "true", "yes")
+        )
+        self.tls_checkbox.setStyleSheet(f"color: {COLORS['text']}; font-size: 13px;")
+        self.layout.addWidget(self.tls_checkbox)
+
         self.button = ModernButton("Join Conference", "primary", self)
         self.layout.addWidget(self.button)
 
         self.button.clicked.connect(self.login)
         self.name_edit.returnPressed.connect(self.login)
         self.host_edit.returnPressed.connect(self.login)
+        self.token_edit.returnPressed.connect(self.login)
     
     def get_name(self):
         return self.name_edit.text().strip()
 
     def get_server_host(self):
         return self.host_edit.text().strip() or "127.0.0.1"
+
+    def get_auth_token(self):
+        return self.token_edit.text()
+
+    def get_use_tls(self):
+        return self.tls_checkbox.isChecked()
     
     def login(self):
         if self.get_name() == "":
@@ -1171,6 +1192,8 @@ class MainWindow(QMainWindow):
         
         self.server_conn.name = self.login_dialog.get_name()
         self.server_conn.server_host = self.login_dialog.get_server_host()
+        self.server_conn.auth_token = self.login_dialog.get_auth_token()
+        self.server_conn.use_tls = self.login_dialog.get_use_tls()
         self.server_conn.start()
         self.init_ui()
 

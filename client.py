@@ -1,7 +1,9 @@
 import errno
 import hashlib
 import json
+import os
 import socket
+import ssl
 import threading
 import time
 import sys
@@ -103,6 +105,9 @@ class ServerConnection(QThread):
         self.audio_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
         self.server_host = DEFAULT_SERVER_HOST
+        self.auth_token = os.environ.get("AVCE_AUTH_TOKEN", "")
+        self.use_tls = os.environ.get("AVCE_USE_TLS", "").lower() in ("1", "true", "yes")
+        self.tls_ca = os.environ.get("AVCE_TLS_CA", "")
         self.connected = False
         self.receiving_files = {}
         self.downloads_dir = "downloads"
@@ -130,11 +135,19 @@ class ServerConnection(QThread):
             self.video_socket.settimeout(5.0)
             self.audio_socket.settimeout(5.0)
 
+            if self.use_tls:
+                ctx = ssl.create_default_context(
+                    cafile=self.tls_ca if self.tls_ca else None
+                )
+                self.main_socket = ctx.wrap_socket(
+                    self.main_socket, server_hostname=self.server_host
+                )
+
             self.main_socket.connect((self.server_host, MAIN_PORT))
             print(f"[DEBUG] Connected to main server successfully")
 
             client.name = self.name
-            send_bytes(self.main_socket, self.name.encode())
+            send_bytes(self.main_socket, encode_handshake(self.name, self.auth_token))
             conn_status = recv_bytes(self.main_socket).decode()
             print(f"[DEBUG] Server response: {conn_status}")
 

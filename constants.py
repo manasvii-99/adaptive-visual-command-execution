@@ -159,6 +159,20 @@ def recvall(sock: socket.socket, n: int) -> bytes:
     return bytes(data)
 
 
+def encode_handshake(name: str, token: str = "") -> bytes:
+    """Encode client handshake payload (username + optional auth token)."""
+    return json.dumps({"name": name, "token": token}, separators=(",", ":")).encode("utf-8")
+
+
+def decode_handshake(raw: bytes) -> tuple[str, str]:
+    """Decode client handshake payload, supporting legacy plain-username handshakes."""
+    text = raw.decode("utf-8")
+    if text.startswith("{"):
+        payload = json.loads(text)
+        return str(payload.get("name", "")), str(payload.get("token", ""))
+    return text, ""
+
+
 def disconnect_socket(sock: socket.socket):
     """Gracefully disconnect and close the socket."""
     try:

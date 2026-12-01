@@ -1,4 +1,6 @@
+import hmac
 import socket
+import ssl
 import threading
 import time
 import os
@@ -267,6 +269,16 @@ def handle_main_conn(name: str):
 def main_server():
     """Main server function"""
     main_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    auth_token = os.environ.get("AVCE_AUTH_TOKEN", "")
+    tls_cert = os.environ.get("AVCE_TLS_CERT", "")
+    tls_key = os.environ.get("AVCE_TLS_KEY", "")
+    ssl_ctx = None
+    if tls_cert and tls_key:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        print("[SECURITY] TLS enabled for TCP control channel")
+    if auth_token:
+        print("[SECURITY] Token authentication enabled")
     
     try:
         main_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -292,14 +304,26 @@ def main_server():
                 
                 # Set socket timeout for initial handshake
                 conn.settimeout(10.0)
+                if ssl_ctx is not None:
+                    conn = ssl_ctx.wrap_socket(conn, server_side=True)
                 
-                # Receive client name
-                name_bytes = recv_bytes(conn)
-                if not name_bytes:
+                # Receive client handshake (name + optional auth token)
+                handshake_bytes = recv_bytes(conn)
+                if not handshake_bytes:
                     conn.close()
                     continue
-                    
-                name = name_bytes.decode()
+
+                try:
+                    name, client_token = decode_handshake(handshake_bytes)
+                except (ValueError, UnicodeDecodeError):
+                    conn.close()
+                    continue
+
+                if auth_token and not hmac.compare_digest(client_token, auth_token):
+                    send_bytes(conn, "Invalid authentication token".encode())
+                    conn.close()
+                    print(f"[REJECTED] {name or addr} - Invalid auth token")
+                    continue
                 
                 # Check if name is already taken
                 with clients_lock:
