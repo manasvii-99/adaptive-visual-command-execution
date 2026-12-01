@@ -35,8 +35,8 @@ class Client:
                     return
                 media_conns[data_type].sendto(msg.serialize(), addr)
             else:
-                if self.main_conn and not self.main_conn._closed:
-                    self.main_conn.send_bytes(msg.serialize())
+                if is_socket_open(self.main_conn):
+                    send_bytes(self.main_conn, msg.serialize())
         except (BrokenPipeError, ConnectionResetError, OSError, socket.error) as e:
             print(f"[{self.name}] [ERROR] Send failed: {e}")
             self.connected = False
@@ -158,11 +158,8 @@ def cleanup_client(client: Client):
         client.media_addrs.update({VIDEO: None, AUDIO: None})
         client.connected = False
         
-        if client.main_conn and not client.main_conn._closed:
-            try:
-                client.main_conn.disconnect()
-            except:
-                client.main_conn.close()
+        if is_socket_open(client.main_conn):
+            disconnect_socket(client.main_conn)
                 
         with clients_lock:
             if client.name in clients and clients[client.name] is client:
@@ -213,7 +210,7 @@ def handle_main_conn(name: str):
         while client.connected:
             try:
                 conn.settimeout(30.0)  # 30 second timeout
-                msg_bytes = conn.recv_bytes()
+                msg_bytes = recv_bytes(conn)
                 
                 if not msg_bytes:
                     print(f"[{name}] Empty message received, client disconnecting")
@@ -288,7 +285,7 @@ def main_server():
                 conn.settimeout(10.0)
                 
                 # Receive client name
-                name_bytes = conn.recv_bytes()
+                name_bytes = recv_bytes(conn)
                 if not name_bytes:
                     conn.close()
                     continue
@@ -300,13 +297,13 @@ def main_server():
                     existing = clients.get(name)
                     if existing is not None and existing.connected:
                         error_msg = "Username already taken"
-                        conn.send_bytes(error_msg.encode())
+                        send_bytes(conn, error_msg.encode())
                         conn.close()
                         print(f"[REJECTED] {name} - Username taken")
                         continue
                 
                 # Accept the client
-                conn.send_bytes(OK.encode())
+                send_bytes(conn, OK.encode())
                 conn.settimeout(None)  # Remove timeout for normal operation
                 
                 # Clean up any existing disconnected client with same name
@@ -346,6 +343,8 @@ def main_server():
         for client in remaining_clients:
             disconnect_client(client)
         main_socket.close()
+        video_conn.close()
+        audio_conn.close()
         print("[SHUTDOWN] Server stopped")
 
 
@@ -353,10 +352,7 @@ if __name__ == "__main__":
     try:
         main_server()
     except KeyboardInterrupt:
-        print(f"\n[EXITING] Keyboard Interrupt")
+        print("\n[EXITING] Keyboard Interrupt")
     except Exception as e:
         print(f"[ERROR] {e}")
         traceback.print_exc()
-    finally:
-        # Force exit
-        os._exit(0)

@@ -1044,7 +1044,7 @@ class LoginDialog(QDialog):
     
     def init_ui(self):
         self.setWindowTitle("Join Video Conference")
-        self.setFixedSize(400, 200)
+        self.setFixedSize(400, 260)
         self.setStyleSheet(f"""
             QDialog {{
                 background-color: {COLORS['surface']};
@@ -1052,11 +1052,11 @@ class LoginDialog(QDialog):
         """)
 
         self.layout = QVBoxLayout()
-        self.layout.setContentsMargins(30, 30, 30, 30)
-        self.layout.setSpacing(20)
+        self.layout.setContentsMargins(30, 24, 30, 24)
+        self.layout.setSpacing(14)
         self.setLayout(self.layout)
 
-        title_label = QLabel("Enter Your Username")
+        title_label = QLabel("Join Conference")
         title_label.setStyleSheet(f"""
             QLabel {{
                 font-size: 20px;
@@ -1068,9 +1068,7 @@ class LoginDialog(QDialog):
         title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.layout.addWidget(title_label)
 
-        self.name_edit = QLineEdit(self)
-        self.name_edit.setPlaceholderText("Enter your username...")
-        self.name_edit.setStyleSheet(f"""
+        input_style = f"""
             QLineEdit {{
                 padding: 6px 10px;
                 border: 2px solid {COLORS['border']};
@@ -1083,18 +1081,31 @@ class LoginDialog(QDialog):
             QLineEdit:focus {{
                 border-color: {COLORS['border_focus']};
             }}
-        """)
+        """
 
+        self.name_edit = QLineEdit(self)
+        self.name_edit.setPlaceholderText("Enter your username...")
+        self.name_edit.setStyleSheet(input_style)
         self.layout.addWidget(self.name_edit)
+
+        self.host_edit = QLineEdit(self)
+        self.host_edit.setText(os.environ.get("AVCE_SERVER_HOST", "127.0.0.1"))
+        self.host_edit.setPlaceholderText("Server IP / Host (e.g. 127.0.0.1)")
+        self.host_edit.setStyleSheet(input_style)
+        self.layout.addWidget(self.host_edit)
 
         self.button = ModernButton("Join Conference", "primary", self)
         self.layout.addWidget(self.button)
 
         self.button.clicked.connect(self.login)
         self.name_edit.returnPressed.connect(self.login)
+        self.host_edit.returnPressed.connect(self.login)
     
     def get_name(self):
-        return self.name_edit.text()
+        return self.name_edit.text().strip()
+
+    def get_server_host(self):
+        return self.host_edit.text().strip() or "127.0.0.1"
     
     def login(self):
         if self.get_name() == "":
@@ -1102,6 +1113,9 @@ class LoginDialog(QDialog):
             return
         if " " in self.get_name():
             QMessageBox.critical(self, "Error", "Username cannot contain spaces")
+            return
+        if self.get_server_host() == "":
+            QMessageBox.critical(self, "Error", "Server host cannot be empty")
             return
         self.accept()
     
@@ -1127,6 +1141,7 @@ class MainWindow(QMainWindow):
             exit()
         
         self.server_conn.name = self.login_dialog.get_name()
+        self.server_conn.server_host = self.login_dialog.get_server_host()
         self.server_conn.start()
         self.init_ui()
 

@@ -34,73 +34,73 @@ MEDIA_SIZE = {
 } # Much smaller, safer sizes
 
 
-def send_bytes(self, msg):
-    """Send bytes with length prefix"""
+def is_socket_open(sock: socket.socket) -> bool:
+    """Check whether a socket is still open without relying on private _closed."""
+    try:
+        return sock is not None and sock.fileno() != -1
+    except OSError:
+        return False
+
+
+def send_bytes(sock: socket.socket, msg: bytes):
+    """Send bytes with 4-byte length prefix."""
     if not msg:
         return
     try:
-        # Prefix each message with a 4-byte length (network byte order)
         msg_with_length = struct.pack('>I', len(msg)) + msg
-        self.sendall(msg_with_length)
+        sock.sendall(msg_with_length)
     except (BrokenPipeError, ConnectionResetError, OSError, socket.error) as e:
         raise e
 
-def recv_bytes(self):
-    """Receive bytes with length prefix"""
+
+def recv_bytes(sock: socket.socket) -> bytes:
+    """Receive bytes with 4-byte length prefix."""
     try:
-        # Read message length and unpack it into an integer
-        raw_msglen = self.recvall(4)
+        raw_msglen = recvall(sock, 4)
         if not raw_msglen:
             return b''
         msglen = struct.unpack('>I', raw_msglen)[0]
-        
-        # Validate message length
+
         if msglen <= 0 or msglen > 10 * 1024 * 1024:  # Max 10MB message
             print(f"[ERROR] Invalid message length: {msglen}")
             return b''
-            
-        # Read the message data
-        return self.recvall(msglen)
+
+        return recvall(sock, msglen)
     except (BrokenPipeError, ConnectionResetError, OSError, socket.error, struct.error):
         return b''
 
-def recvall(self, n):
-    """Helper function to recv n bytes or return None if EOF is hit"""
+
+def recvall(sock: socket.socket, n: int) -> bytes:
+    """Helper function to recv n bytes or return b'' if EOF/error is hit."""
     if n <= 0:
         return b''
-        
+
     data = bytearray()
     while len(data) < n:
         try:
             remaining = n - len(data)
-            packet = self.recv(remaining)
+            packet = sock.recv(remaining)
             if not packet:
-                # Connection closed
                 return b''
             data.extend(packet)
         except (BrokenPipeError, ConnectionResetError, OSError, socket.error):
             return b''
     return bytes(data)
 
-def disconnect(self):
-    """Gracefully disconnect the socket"""
+
+def disconnect_socket(sock: socket.socket):
+    """Gracefully disconnect and close the socket."""
     try:
-        if hasattr(self, '_closed') and not self._closed:
-            # Send disconnect message if it's a main connection
+        if is_socket_open(sock):
             msg = Message(SERVER, DISCONNECT)
             try:
-                self.send_bytes(msg.serialize())
-            except:
-                pass  # Ignore errors when sending disconnect message
-        self.close()
-    except:
-        pass  # Ignore any errors during disconnect
-
-# Monkey patch the socket class
-socket.socket.send_bytes = send_bytes
-socket.socket.recv_bytes = recv_bytes
-socket.socket.recvall = recvall
-socket.socket.disconnect = disconnect
+                send_bytes(sock, msg.serialize())
+            except Exception:
+                pass
+        if sock is not None:
+            sock.close()
+    except Exception:
+        pass
 
 @dataclass
 class Message:

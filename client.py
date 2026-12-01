@@ -13,10 +13,7 @@ from datetime import datetime
 
 from constants import *
 
-IP = socket.gethostbyname(socket.gethostname())
-# IP = "172.27.43.27"  # Uncomment and set manually if needed
-VIDEO_ADDR = (IP, VIDEO_PORT)
-AUDIO_ADDR = (IP, AUDIO_PORT)
+DEFAULT_SERVER_HOST = os.environ.get("AVCE_SERVER_HOST", "127.0.0.1")
 
 # Special marker for camera off state
 CAMERA_OFF_MARKER = b'CAMERA_OFF_MARKER_V1'
@@ -102,6 +99,7 @@ class ServerConnection(QThread):
         self.video_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.audio_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
+        self.server_host = DEFAULT_SERVER_HOST
         self.connected = False
         self.receiving_files = {}
         self.downloads_dir = "downloads"
@@ -122,18 +120,18 @@ class ServerConnection(QThread):
 
     def init_conn(self):
         try:
-            print(f"[DEBUG] Attempting to connect to {IP}:{MAIN_PORT}")
+            print(f"[DEBUG] Attempting to connect to {self.server_host}:{MAIN_PORT}")
 
             self.main_socket.settimeout(10.0)
             self.video_socket.settimeout(5.0)
             self.audio_socket.settimeout(5.0)
 
-            self.main_socket.connect((IP, MAIN_PORT))
+            self.main_socket.connect((self.server_host, MAIN_PORT))
             print(f"[DEBUG] Connected to main server successfully")
 
             client.name = self.name
-            self.main_socket.send_bytes(self.name.encode())
-            conn_status = self.main_socket.recv_bytes().decode()
+            send_bytes(self.main_socket, self.name.encode())
+            conn_status = recv_bytes(self.main_socket).decode()
             print(f"[DEBUG] Server response: {conn_status}")
 
             if conn_status != OK:
@@ -269,9 +267,9 @@ class ServerConnection(QThread):
                         f"[WARNING] {msg.data_type} packet too large: {len(msg_bytes)} bytes - SKIPPING")
                     return
                 conn.sendto(
-                    msg_bytes, (IP, VIDEO_PORT if msg.data_type == VIDEO else AUDIO_PORT))
+                    msg_bytes, (self.server_host, VIDEO_PORT if msg.data_type == VIDEO else AUDIO_PORT))
             else:
-                conn.send_bytes(msg_bytes)
+                send_bytes(conn, msg_bytes)
         except OSError as e:
             winerr = getattr(e, 'winerror', None)
             errnum = getattr(e, 'errno', None)
@@ -378,7 +376,7 @@ class ServerConnection(QThread):
                 if media in [VIDEO, AUDIO]:
                     msg_bytes, addr = conn.recvfrom(MEDIA_SIZE[media])
                 else:
-                    msg_bytes = conn.recv_bytes()
+                    msg_bytes = recv_bytes(conn)
 
                 if not msg_bytes:
                     time.sleep(0.01)
@@ -527,4 +525,9 @@ if __name__ == "__main__":
 
     status_code = app.exec()
     server_conn.disconnect_server()
-    os._exit(status_code)
+    server_conn.wait(2000)
+    if client.camera is not None:
+        client.camera.release()
+    if client.microphone is not None:
+        client.microphone.close()
+    sys.exit(status_code)
