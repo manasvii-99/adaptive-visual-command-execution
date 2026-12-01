@@ -1,6 +1,7 @@
 import json
 import socket
 import struct
+import time
 from dataclasses import astuple, dataclass
 import numpy as np
 
@@ -26,12 +27,79 @@ AUDIO = 'Audio'
 TEXT = 'Text'
 FILE = 'File'
 
-# FIXED: Reduced UDP packet sizes to avoid network limits
-# Most networks have MTU of 1500 bytes, so UDP payload should be well under that
+# UDP datagram chunking (keeps each datagram below standard 1500-byte Ethernet MTU)
+UDP_CHUNK_PAYLOAD = 1200
+UDP_RECV_SIZE = 2048
+UDP_CHUNK_HEADER_FORMAT = ">IHH"
+UDP_CHUNK_HEADER_SIZE = struct.calcsize(UDP_CHUNK_HEADER_FORMAT)
+
 MEDIA_SIZE = {
-    VIDEO: 26000,   # ~29KB for encoded frame + overhead
-    AUDIO: 4500     # ~1.5KB for audio data + overhead
-} # Much smaller, safer sizes
+    VIDEO: 26000,   # Max assembled video frame size
+    AUDIO: 4500     # Max assembled audio packet size
+}
+
+
+def pack_udp_chunks(packet_id: int, data: bytes, max_payload: int = UDP_CHUNK_PAYLOAD) -> list[bytes]:
+    """Split a serialized payload into MTU-safe UDP datagram chunks."""
+    if not data:
+        return []
+    total_chunks = (len(data) + max_payload - 1) // max_payload
+    if total_chunks > 65535:
+        raise ValueError("Payload too large for UDP chunking")
+    pid = packet_id & 0xFFFFFFFF
+    chunks = []
+    for idx in range(total_chunks):
+        start = idx * max_payload
+        part = data[start : start + max_payload]
+        header = struct.pack(UDP_CHUNK_HEADER_FORMAT, pid, idx, total_chunks)
+        chunks.append(header + part)
+    return chunks
+
+
+class UdpChunkAssembler:
+    """Reassembles MTU-safe UDP chunks per sender address and packet_id."""
+
+    def __init__(self, ttl_seconds: float = 1.0, max_pending: int = 128):
+        self.ttl_seconds = ttl_seconds
+        self.max_pending = max_pending
+        self._pending = {}
+
+    def feed(self, addr, datagram: bytes):
+        if not datagram or len(datagram) <= UDP_CHUNK_HEADER_SIZE:
+            return None
+        packet_id, chunk_idx, total_chunks = struct.unpack(
+            UDP_CHUNK_HEADER_FORMAT, datagram[:UDP_CHUNK_HEADER_SIZE]
+        )
+        payload = datagram[UDP_CHUNK_HEADER_SIZE:]
+        if total_chunks == 0 or chunk_idx >= total_chunks:
+            return None
+        if total_chunks == 1:
+            return payload
+
+        now = time.monotonic()
+        key = (addr, packet_id)
+        entry = self._pending.get(key)
+        if entry is None or entry["total"] != total_chunks:
+            if len(self._pending) >= self.max_pending:
+                self._prune(now)
+            entry = {"total": total_chunks, "chunks": {}, "ts": now}
+            self._pending[key] = entry
+
+        entry["chunks"][chunk_idx] = payload
+        entry["ts"] = now
+
+        if len(entry["chunks"]) == total_chunks:
+            self._pending.pop(key, None)
+            return b"".join(entry["chunks"][i] for i in range(total_chunks))
+        return None
+
+    def _prune(self, now: float):
+        expired = [k for k, v in self._pending.items() if now - v["ts"] > self.ttl_seconds]
+        for k in expired:
+            self._pending.pop(k, None)
+        while len(self._pending) >= self.max_pending:
+            oldest_key = next(iter(self._pending))
+            self._pending.pop(oldest_key, None)
 
 
 def is_socket_open(sock: socket.socket) -> bool:

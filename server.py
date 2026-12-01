@@ -4,6 +4,7 @@ import time
 import os
 import traceback
 from dataclasses import dataclass, field
+from itertools import count
 
 from constants import *
 
@@ -14,6 +15,7 @@ clients_lock = threading.RLock()
 video_conn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 audio_conn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 media_conns = {VIDEO: video_conn, AUDIO: audio_conn}
+_udp_packet_seq = count(1)
 
 @dataclass
 class Client:
@@ -33,7 +35,9 @@ class Client:
                 if addr is None:
                     # Skip if no media address registered yet
                     return
-                media_conns[data_type].sendto(msg.serialize(), addr)
+                pid = next(_udp_packet_seq)
+                for chunk in pack_udp_chunks(pid, msg.serialize()):
+                    media_conns[data_type].sendto(chunk, addr)
             else:
                 if is_socket_open(self.main_conn):
                     send_bytes(self.main_conn, msg.serialize())
@@ -104,13 +108,18 @@ def media_server(media: str, port: int):
 
     consecutive_errors = 0
     max_errors = 10
+    assembler = UdpChunkAssembler()
     
     while True:
         try:
             conn.settimeout(1.0)  # 1 second timeout for graceful shutdown
-            msg_bytes, addr = conn.recvfrom(MEDIA_SIZE[media])
+            datagram, addr = conn.recvfrom(UDP_RECV_SIZE)
             consecutive_errors = 0  # Reset error counter on success
             
+            if not datagram:
+                continue
+
+            msg_bytes = assembler.feed(addr, datagram)
             if not msg_bytes:
                 continue
                 

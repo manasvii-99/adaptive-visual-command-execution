@@ -1,9 +1,12 @@
 import errno
+import hashlib
+import json
 import socket
 import threading
 import time
 import sys
 from collections import defaultdict, deque
+from itertools import count
 import os
 from PyQt6.QtCore import QThreadPool, QRunnable, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -103,6 +106,7 @@ class ServerConnection(QThread):
         self.connected = False
         self.receiving_files = {}
         self.downloads_dir = "downloads"
+        self._udp_packet_seq = count(1)
 
     def run(self):
         if not self.init_conn():
@@ -248,9 +252,9 @@ class ServerConnection(QThread):
         except Exception:
             pass
 
-        for sender, (filepath, fhandle) in list(self.receiving_files.items()):
+        for sender, entry in list(self.receiving_files.items()):
             try:
-                fhandle.close()
+                entry["handle"].close()
             except Exception:
                 pass
         self.receiving_files.clear()
@@ -266,8 +270,10 @@ class ServerConnection(QThread):
                     print(
                         f"[WARNING] {msg.data_type} packet too large: {len(msg_bytes)} bytes - SKIPPING")
                     return
-                conn.sendto(
-                    msg_bytes, (self.server_host, VIDEO_PORT if msg.data_type == VIDEO else AUDIO_PORT))
+                pid = next(self._udp_packet_seq)
+                target_addr = (self.server_host, VIDEO_PORT if msg.data_type == VIDEO else AUDIO_PORT)
+                for chunk in pack_udp_chunks(pid, msg_bytes):
+                    conn.sendto(chunk, target_addr)
             else:
                 send_bytes(conn, msg_bytes)
         except OSError as e:
@@ -289,16 +295,32 @@ class ServerConnection(QThread):
     def send_file(self, filepath: str, to_names: tuple[str]):
         filename = os.path.basename(filepath)
         try:
+            file_size = os.path.getsize(filepath)
+            digest = hashlib.sha256()
             with open(filepath, 'rb') as f:
                 while True:
-                    data = f.read(SIZE)
+                    block = f.read(65536)
+                    if not block:
+                        break
+                    digest.update(block)
+            meta = json.dumps({
+                "name": filename,
+                "size": file_size,
+                "sha256": digest.hexdigest(),
+            })
+            self.send_msg(self.main_socket, Message(self.name, POST, FILE, meta, to_names))
+
+            chunk_size = 16384
+            with open(filepath, 'rb') as f:
+                while True:
+                    data = f.read(chunk_size)
                     if not data:
                         break
                     msg = Message(self.name, POST, FILE, data, to_names)
                     self.send_msg(self.main_socket, msg)
                 msg = Message(self.name, POST, FILE, None, to_names)
                 self.send_msg(self.main_socket, msg)
-            self.add_msg_signal.emit(self.name, f"File {filename} sent.")
+            self.add_msg_signal.emit(self.name, f"File {filename} sent ({file_size} bytes).")
         except Exception as e:
             self.add_msg_signal.emit("System", f"Error sending file: {e}")
 
@@ -368,18 +390,21 @@ class ServerConnection(QThread):
         """Handle connection for TEXT (TCP) or VIDEO/AUDIO (UDP)"""
         consecutive_errors = 0
         max_errors = 10
+        assembler = UdpChunkAssembler() if media in [VIDEO, AUDIO] else None
 
         print(f"[{self.name}] [{media}] Handler started")
 
         while self.connected:
             try:
                 if media in [VIDEO, AUDIO]:
-                    msg_bytes, addr = conn.recvfrom(MEDIA_SIZE[media])
+                    datagram, addr = conn.recvfrom(UDP_RECV_SIZE)
+                    msg_bytes = assembler.feed(addr, datagram) if datagram else b''
                 else:
                     msg_bytes = recv_bytes(conn)
 
                 if not msg_bytes:
-                    time.sleep(0.01)
+                    if media not in [VIDEO, AUDIO]:
+                        time.sleep(0.01)
                     continue
 
                 try:
@@ -474,9 +499,21 @@ class ServerConnection(QThread):
             all_clients.pop(client_name)
 
     def handle_file_message(self, msg, client_name):
-        """Handle file transfer messages safely per sender in downloads/."""
+        """Handle file transfer messages safely per sender in downloads/ with SHA-256 verification."""
         if isinstance(msg.data, str):
-            safe_name = os.path.basename(msg.data).strip()
+            raw_name = msg.data
+            expected_size = None
+            expected_sha256 = None
+            if msg.data.startswith("{"):
+                try:
+                    meta = json.loads(msg.data)
+                    raw_name = meta.get("name", "")
+                    expected_size = meta.get("size")
+                    expected_sha256 = meta.get("sha256")
+                except json.JSONDecodeError:
+                    pass
+
+            safe_name = os.path.basename(raw_name).strip()
             if not safe_name or safe_name in (".", ".."):
                 print(f"[{self.name}] [WARN] Rejected invalid filename from {client_name}: {msg.data!r}")
                 return
@@ -492,24 +529,44 @@ class ServerConnection(QThread):
 
             if client_name in self.receiving_files:
                 try:
-                    self.receiving_files[client_name][1].close()
+                    self.receiving_files[client_name]["handle"].close()
                 except Exception:
                     pass
 
             fhandle = open(dest_path, 'wb')
-            self.receiving_files[client_name] = (dest_path, fhandle)
+            self.receiving_files[client_name] = {
+                "path": dest_path,
+                "handle": fhandle,
+                "hasher": hashlib.sha256(),
+                "received": 0,
+                "expected_size": expected_size,
+                "expected_sha256": expected_sha256,
+            }
         elif msg.data is None:
             entry = self.receiving_files.pop(client_name, None)
             if entry:
-                dest_path, fhandle = entry
-                fhandle.close()
-                self.add_msg_signal.emit(
-                    client_name, f"File {os.path.basename(dest_path)} received.")
+                entry["handle"].close()
+                fname = os.path.basename(entry["path"])
+                actual_hash = entry["hasher"].hexdigest()
+                expected_hash = entry.get("expected_sha256")
+                if expected_hash and actual_hash != expected_hash:
+                    self.add_msg_signal.emit(
+                        client_name,
+                        f"File {fname} received ({entry['received']} bytes) - WARNING: SHA-256 mismatch!",
+                    )
+                elif expected_hash:
+                    self.add_msg_signal.emit(
+                        client_name,
+                        f"File {fname} received ({entry['received']} bytes, SHA-256 verified).",
+                    )
+                else:
+                    self.add_msg_signal.emit(client_name, f"File {fname} received.")
         elif isinstance(msg.data, (bytes, bytearray)):
             entry = self.receiving_files.get(client_name)
             if entry:
-                _, fhandle = entry
-                fhandle.write(msg.data)
+                entry["handle"].write(msg.data)
+                entry["hasher"].update(msg.data)
+                entry["received"] += len(msg.data)
 
 
 client = Client("You", current_device=True)

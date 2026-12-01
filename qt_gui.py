@@ -1265,13 +1265,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", f"{data_type} cannot be empty")
             return
         
-        msg = Message(self.client.name, POST, data_type, data=msg_text, to_names=selected)
-        self.server_conn.send_msg(self.server_conn.main_socket, msg)
-        
         if data_type == FILE:
             send_file_thread = Worker(self.server_conn.send_file, filepath, selected)
             self.server_conn.threadpool.start(send_file_thread)
             msg_text = f"Sending {msg_text}..."
+        else:
+            msg = Message(self.client.name, POST, data_type, data=msg_text, to_names=selected)
+            self.server_conn.send_msg(self.server_conn.main_socket, msg)
 
         self.chat_widget.add_msg("You", ", ".join(selected), msg_text)
     
