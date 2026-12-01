@@ -1,9 +1,24 @@
 import json
+import logging
+import os
 import socket
 import struct
 import time
 from dataclasses import astuple, dataclass
 import numpy as np
+
+
+def get_logger(name: str) -> logging.Logger:
+    """Return a configured logger respecting AVCE_LOG_LEVEL."""
+    logger = logging.getLogger(name)
+    if not logging.getLogger().handlers:
+        level_name = os.environ.get("AVCE_LOG_LEVEL", "INFO").upper()
+        level = getattr(logging, level_name, logging.INFO)
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        )
+    return logger
 
 PORT = 53535
 MAIN_PORT = 53530

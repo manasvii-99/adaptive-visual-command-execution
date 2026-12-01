@@ -14,7 +14,18 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from constants import Message, POST, TEXT, VIDEO, FILE  # noqa: E402
+from constants import (  # noqa: E402
+    Message,
+    POST,
+    TEXT,
+    VIDEO,
+    FILE,
+    UDP_RECV_SIZE,
+    pack_udp_chunks,
+    UdpChunkAssembler,
+    encode_handshake,
+    decode_handshake,
+)
 
 
 class TestMessageSerialization(unittest.TestCase):
@@ -39,6 +50,30 @@ class TestMessageSerialization(unittest.TestCase):
     def test_invalid_frame_rejected(self):
         with self.assertRaises(ValueError):
             Message.deserialize(b"bad")
+
+
+class TestUdpChunkingAndHandshake(unittest.TestCase):
+    def test_single_and_multi_chunk_reassembly(self):
+        asm = UdpChunkAssembler()
+        small = b"hello"
+        small_chunks = pack_udp_chunks(1, small)
+        self.assertEqual(len(small_chunks), 1)
+        self.assertEqual(asm.feed(("127.0.0.1", 5000), small_chunks[0]), small)
+
+        large = os.urandom(5000)
+        chunks = pack_udp_chunks(2, large)
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertLessEqual(len(c), UDP_RECV_SIZE)
+
+        results = [asm.feed(("127.0.0.1", 5000), c) for c in reversed(chunks)]
+        self.assertIsNone(results[0])
+        self.assertEqual(results[-1], large)
+
+    def test_handshake_round_trip_and_legacy(self):
+        raw = encode_handshake("alice", "top-secret")
+        self.assertEqual(decode_handshake(raw), ("alice", "top-secret"))
+        self.assertEqual(decode_handshake(b"legacy_user"), ("legacy_user", ""))
 
 
 class TestFileTransferSanitization(unittest.TestCase):

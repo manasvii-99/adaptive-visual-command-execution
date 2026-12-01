@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+downloads/
+logs/
+*.log
+.venv/
+venv/
+gesture_config.json

@@ -10,6 +10,8 @@ from itertools import count
 
 from constants import *
 
+logger = get_logger("avce.server")
+
 IP = ''  # Bind to all available interfaces
 
 clients = {} # list of clients connected to the server
@@ -44,10 +46,10 @@ class Client:
                 if is_socket_open(self.main_conn):
                     send_bytes(self.main_conn, msg.serialize())
         except (BrokenPipeError, ConnectionResetError, OSError, socket.error) as e:
-            print(f"[{self.name}] [ERROR] Send failed: {e}")
+            logger.error("[%s] Send failed: %s", self.name, e)
             self.connected = False
         except Exception as e:
-            print(f"[{self.name}] [ERROR] Unexpected error: {e}")
+            logger.error("[%s] Unexpected error: %s", self.name, e)
             self.connected = False
 
 
@@ -103,9 +105,9 @@ def media_server(media: str, port: int):
     try:
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         conn.bind((IP, port))
-        print(f"[LISTENING] {media} Server is listening on {IP if IP else 'all interfaces'}:{port}")
+        logger.info("%s server listening on %s:%s", media, IP if IP else 'all interfaces', port)
     except Exception as e:
-        print(f"[ERROR] Failed to bind {media} server on port {port}: {e}")
+        logger.error("Failed to bind %s server on port %s: %s", media, port, e)
         return
 
     consecutive_errors = 0
@@ -284,7 +286,7 @@ def main_server():
         main_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         main_socket.bind((IP, MAIN_PORT))
         main_socket.listen(5)  # Allow up to 5 pending connections
-        print(f"[LISTENING] Main Server is listening on {IP if IP else 'all interfaces'}:{MAIN_PORT}")
+        logger.info("Main server listening on %s:%s", IP if IP else 'all interfaces', MAIN_PORT)
 
         # Start media servers in daemon threads
         video_server_thread = threading.Thread(target=media_server, args=(VIDEO, VIDEO_PORT), daemon=True)
